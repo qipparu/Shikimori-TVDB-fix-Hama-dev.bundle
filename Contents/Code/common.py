@@ -28,6 +28,7 @@ PlexRoot          = Core.app_support_path
 CachePath         = os.path.join(PlexRoot, "Plug-in Support", "Data", "com.plexapp.agents.hama", "DataItems")
 downloaded        = {'posters':0, 'art':0, 'seasons':0, 'banners':0, 'themes':0, 'thumbs': 0} 
 netLock           = Thread.Lock()
+netHostLocks      = {}
 netLocked         = {}
 WEB_LINK          = "<a href='%s' target='_blank'>%s</a>"
 TVDB_SERIE_URL    = 'https://thetvdb.com/?tab=series&id='  # Used in error_log generation
@@ -375,6 +376,16 @@ def throttle_add(index=""):
     if index not in THROTTLE: THROTTLE[index] = []
     THROTTLE[index].append(time.time())
 
+def GetHostLock(url):
+  ''' One download lock per host, so a slow or rate limited provider doesn't hold up the others
+  '''
+  host = urlDomain(url)
+  netLock.acquire()
+  try:
+    if host not in netHostLocks:  netHostLocks[host] = Thread.Lock()
+    return host, netHostLocks[host]
+  finally:  netLock.release()
+
 def LoadFile(filename="", relativeDirectory="", url="", headers={}, data=None, cache=CACHE_1DAY*6, sleep=0, throttle=["", 0, 0]):
   ''' Load file in Plex Media Server/Plug-in Support/Data/com.plexapp.agents.hama/DataItems if cache time not passed
   '''
@@ -401,13 +412,14 @@ def LoadFile(filename="", relativeDirectory="", url="", headers={}, data=None, c
         break
 
     # Thread lock aquire
-    netLock.acquire()
+    host, hostLock = GetHostLock(url)
+    hostLock.acquire()
 
-    # Safeguard if netLock does not work as expected
-    while 'LoadFile' in netLocked and netLocked['LoadFile'][0]:
-      Log.Root("Waiting for lock: 'LoadFile'")
+    # Safeguard if the lock does not work as expected
+    while 'LoadFile-'+host in netLocked and netLocked['LoadFile-'+host][0]:
+      Log.Root("Waiting for lock: 'LoadFile-{}'".format(host))
       time.sleep(1)
-    netLocked['LoadFile'] = (True, int(time.time())) #Log.Root("Lock acquired: 'LoadFile'")
+    netLocked['LoadFile-'+host] = (True, int(time.time())) #Log.Root("Lock acquired: 'LoadFile'")
     
     # Download URL to memory, Plex cache to 1 day
     try:
@@ -421,11 +433,11 @@ def LoadFile(filename="", relativeDirectory="", url="", headers={}, data=None, c
     # Sleeping after call completion to prevent ban
     time.sleep(sleep)
 
-    # Safeguard if netLock does not work as expected
-    netLocked['LoadFile'] = (False, 0)  #Log.Root("Lock released: 'LoadFile'")
+    # Safeguard if the lock does not work as expected
+    netLocked['LoadFile-'+host] = (False, 0)  #Log.Root("Lock released: 'LoadFile'")
 
     # Thread lock release
-    netLock.release()
+    hostLock.release()
     
     # Donwnloaded File checks and saving as cache  #if str(file).startswith("<Element error at ") or file in ('<error>Banned</error>', '<error>aid Missing or Invalid</error>'): 
     if file_downloaded:
@@ -476,6 +488,7 @@ def write_logs(media, movie, error_log, source, AniDBid, TVDBid):
   """ HAMA - Load logs, add non-present entried then Write log files to Plug-in /Support/Data/com.plexapp.agents.hama/DataItems
   """
   Log.Info("=== common.write_logs() ===".ljust(157, '='))
+  AniDBid, TVDBid = str(AniDBid or ''), str(TVDBid or '')  # Either id can be None when the series has no mapping
   if  source == 'anidb':  source = 'AniDBid'
   elif source == 'tvdb':  source = 'TVDBid'
 
@@ -491,8 +504,9 @@ def write_logs(media, movie, error_log, source, AniDBid, TVDBid):
       time.sleep(1)
       sleep_time += 1
       if sleep_time > sleep_time_max:
-        Log.Error("Could not obtain the lock in {}sec & lock age is {}sec. Skipping log update.".format(sleep_time_max, int(time.time())-netLocked[1] if 1 in netLocked else "never"))
-        continue #break #netLock.acquire()
+        Log.Error("Could not obtain the lock in {}sec & lock age is {}sec.".format(sleep_time_max, int(time.time())-netLocked[log][1]))
+        break
+    if log in netLocked and netLocked[log][0] and int(time.time())-netLocked[log][1] < 60:  continue  # Still in use, an older lock was left behind by a failed update
     netLocked[log] = (True, int(time.time()))
   
     ### Load previous entries ###
@@ -733,6 +747,7 @@ def UpdateMeta(metadata, media, movie, MetaSources, mappingList):
           for source in [source_.strip() for source_ in (Prefs[field].split('|')[1] if '|' in Prefs[field] else Prefs[field]).split(',')]:  #if shared by title and eps take later priority
             if source in MetaSources:
               if Dict(MetaSources, source, 'seasons', new_season, 'episodes', new_episode, field):
+                if source=='TheMovieDb' and (source_title if field=='title' else field=='thumbs' and len(source_list)>1):  continue  # TMDB only fills gaps, titles and thumbs would otherwise compete with other sources
                 if field=='title':  
                   language_rank = Dict(MetaSources, source,  'seasons', new_season, 'episodes', new_episode, 'language_rank')
                   if language_rank not in ('', None) and language_rank < rank or len(languages)< rank:  #Manage title language for AniDB and TheTVDB by recording the rank

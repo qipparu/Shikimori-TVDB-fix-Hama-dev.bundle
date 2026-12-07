@@ -289,6 +289,12 @@ flowchart TD
 
 ---
 
+## 🧪 Tests
+
+`python -m unittest discover -s tests -v` runs the offline tests outside Plex (requires Python 2.7 and `lxml`). `tests/data` holds small extracts of the AniDB titles and Anime-Lists files.
+
+---
+
 ## ⚠️ Дисклеймер
 
 - Исходный код модификаций, новые модули интеграции со сторонними API и документация подготовлены при содействии **искусственного интеллекта (ИИ)**.

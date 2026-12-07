@@ -13,6 +13,7 @@ from urllib import quote
 import common
 from common import Log, DictString, Dict, SaveDict, GetXml # Direct import of heavily used functions
 import AnimeLists
+import AniDB
 
 ### Variables ###
 TVDB_API_KEY               = 'A27AD9BE0DA63333'
@@ -26,6 +27,8 @@ TVDB_EPISODE_PAGE_URL      = TVDB_SERIES_URL + '/episodes?page={page}'
 TVDB_ACTORS_URL            = TVDB_SERIES_URL + '/actors'
 TVDB_SERIES_IMG_INFO_URL   = TVDB_SERIES_URL + '/images'
 TVDB_SERIES_IMG_QUERY_URL  = TVDB_SERIES_URL + '/images/query?keyType={type}'
+
+TVDB_SEARCH_URL            = TVDB_BASE_URL + '/search/series?name=%s'
 
 ### TVDB API v4 ###
 TVDB_V4_BASE_URL           = 'https://api4.thetvdb.com/v4'
@@ -190,6 +193,7 @@ def GetMetadata(media, movie, error_log, lang, metadata_source, AniDBid, TVDBid,
       if anidb_numbering:
         if Dict(mappingList, 'defaulttvdbseason_a'):  season, episode          = '1', str(abs_number)
         else:                                         season, episode, anidbid = AnimeLists.anidb_ep(mappingList, season, episode)
+        if anidbid == 'xxxxxxx':  continue  # Not part of this AniDB series, so it must not fill an AniDB episode with the same number
       elif metadata_source in ('tvdb3', 'tvdb4'):  
         for s in media.seasons:  #if abs id exists on disk, leave specials with no translation
           if  str(abs_number) in list_abs_eps and str(abs_number) in media.seasons[s].episodes and s!="0":  season, episode = s, str(abs_number);  break
@@ -368,50 +372,73 @@ def EnsureTVDB4Token():
   """ Obtain/refresh Bearer token for TVDB API v4
   """
   global TVDB_V4_HEADERS, TVDB_V4_AUTH_TIME
-  v4_key = Prefs['Tvdb4ApiKey']
-  if not v4_key or v4_key in ('None', 'N/A'):  Log.Root("TheTVDBv2.EnsureTVDB4Token() - No api key found: Prefs['Tvdb4ApiKey']");  return
+  try:               v4_key = Prefs['Tvdb4ApiKey']
+  except Exception:  v4_key = ''
+  if not v4_key or v4_key in ('None', 'N/A'):  Log.Root("TheTVDBv2.EnsureTVDB4Token() - No api key found: Prefs['Tvdb4ApiKey']");  return False
   if 'Authorization' not in TVDB_V4_HEADERS or (TVDB_V4_AUTH_TIME and (time.time()-TVDB_V4_AUTH_TIME) > CACHE_1DAY/2):
     try:
       TVDB_V4_HEADERS['Authorization'] = 'Bearer ' + JSON.ObjectFromString(HTTP.Request(TVDB_V4_LOGIN_URL, data=JSON.StringFromObject({'apikey': v4_key}), headers=common.COMMON_HEADERS, cacheTime=0).content)['data']['token']
       TVDB_V4_AUTH_TIME = time.time()
     except Exception as e:  Log.Root('TheTVDBv2.EnsureTVDB4Token() - Authorization Error: {}'.format(e))
     else:                   Log.Root('TheTVDBv2.EnsureTVDB4Token() - URL {}'.format(TVDB_V4_LOGIN_URL))
+  return 'Authorization' in TVDB_V4_HEADERS
+
+class SearchResults(list):
+  ''' Stand-in for Plex's search results, so another source's Search() can be read back instead of returned to Plex
+  '''
+  def Append(self, result):  self.append(result)
 
 def Search(results,  media, lang, manual, movie):  #if maxi<50:  maxi = tvdb.Search_TVDB(results, media, lang, manual, movie)
   '''search for TVDB id series
+     Uses TVDB API v4 search when Tvdb4ApiKey is configured; otherwise searches AniDB titles and maps each AniDB id to its TVDB series with the Anime-Lists mapping.
   '''
   Log.Info("=== TheTVDB.Search() ===".ljust(157, '='))
   orig_title = ( media.title if movie else media.show )
   maxi       = 0
-  EnsureTVDB4Token()
+  if EnsureTVDB4Token():
+    year_str = str(media.year) if getattr(media, 'year', None) and str(media.year).isdigit() and len(str(media.year)) == 4 else ''
+    lang_3   = lang if len(lang or '') == 3 else ISO639_2.get(lang, '')
 
-  year_str = str(media.year) if getattr(media, 'year', None) and str(media.year).isdigit() and len(str(media.year)) == 4 else ''
-  lang_3   = lang if len(lang or '') == 3 else ISO639_2.get(lang, '')
+    def fetch_search(query_title, query_year='', query_lang=''):
+      url   = TVDB_V4_SEARCH_URL % quote(query_title) + ('&year=' + quote(query_year) if query_year else '') + ('&language=' + quote(query_lang) if query_lang else '')
+      fname = 'v4_search_{}{}{}.json'.format(quote(query_title), '_' + query_year if query_year else '', '_' + query_lang if query_lang else '')
+      return Dict(common.LoadFile(filename=fname, relativeDirectory=os.path.join("TheTVDB", "json"), url=url, headers=TVDB_V4_HEADERS), 'data', default=[])
 
-  def fetch_search(query_title, query_year='', query_lang=''):
-    url   = TVDB_V4_SEARCH_URL % quote(query_title) + ('&year=' + quote(query_year) if query_year else '') + ('&language=' + quote(query_lang) if query_lang else '')
-    fname = 'v4_search_{}{}{}.json'.format(quote(query_title), '_' + query_year if query_year else '', '_' + query_lang if query_lang else '')
-    return Dict(common.LoadFile(filename=fname, relativeDirectory=os.path.join("TheTVDB", "json"), url=url, headers=TVDB_V4_HEADERS), 'data', default=[])
+    series_list = []
+    try:
+      series_list = fetch_search(orig_title, year_str, lang_3)
+      if not series_list and lang_3:    series_list = fetch_search(orig_title, year_str)
+      if not series_list and year_str:  series_list = fetch_search(orig_title)
+      if not series_list and re.search(r'\s*\(\d{4}\)$', orig_title):
+        clean_title = re.sub(r'\s*\(\d{4}\)$', '', orig_title)
+        series_list = fetch_search(clean_title, year_str) or fetch_search(clean_title)
+    except Exception as e:  Log.Error("TVDB Loading search JSON failed, Exception: '%s'" % e);  series_list = []
 
-  series_list = []
-  try:
-    series_list = fetch_search(orig_title, year_str, lang_3)
-    if not series_list and lang_3:    series_list = fetch_search(orig_title, year_str)
-    if not series_list and year_str:  series_list = fetch_search(orig_title)
-    if not series_list and re.search(r'\s*\(\d{4}\)$', orig_title):
-      clean_title = re.sub(r'\s*\(\d{4}\)$', '', orig_title)
-      series_list = fetch_search(clean_title, year_str) or fetch_search(clean_title)
-  except Exception as e:  Log.Error("TVDB Loading search JSON failed, Exception: '%s'" % e);  series_list = []
+    for serie in series_list:
+      series_id   = str(Dict(serie, 'tvdb_id') or '')
+      series_year = Dict(serie, 'year') or None
+      series_name = Dict(serie, 'translations', lang_3) or Dict(serie, 'name') or ''
+      if not series_id or not series_name:  continue
 
-  for serie in series_list:
-    series_id   = str(Dict(serie, 'tvdb_id') or '')
-    series_year = Dict(serie, 'year') or None
-    series_name = Dict(serie, 'translations', lang_3) or Dict(serie, 'name') or ''
-    if not series_id or not series_name:  continue
+      titles_to_check = set(filter(None, [Dict(serie, 'translations', lang_3), Dict(serie, 'name')] + (Dict(serie, 'aliases') or [])))
+      score = max([100 - 100*Util.LevenshteinDistance(orig_title, t.encode('utf-8') if isinstance(t, unicode) else t) / max(len(orig_title), len(t)) if orig_title!=t else 100 for t in titles_to_check] or [0])
+      if maxi<score:  maxi = score
+      Log.Info("TVDB  - score: '%3d', id: '%6s', title: '%s'" % (score, series_id, series_name))
+      results.Append(MetadataSearchResult(id="%s-%s" % ("tvdb", series_id), name="%s [%s-%s]" % (series_name, "tvdb", series_id), year=series_year, lang=lang, score=score) )
+    if series_list:  return maxi
 
-    titles_to_check = set(filter(None, [Dict(serie, 'translations', lang_3), Dict(serie, 'name')] + (Dict(serie, 'aliases') or [])))
-    score = max([100 - 100*Util.LevenshteinDistance(orig_title, t.encode('utf-8') if isinstance(t, unicode) else t) / max(len(orig_title), len(t)) if orig_title!=t else 100 for t in titles_to_check] or [0])
+  if movie or max(map(int, media.seasons.keys()))<=1:  return 0  # AniDB.Search() already ran on the same titles and keeps AniDB numbering
+  if AnimeLists.AniDBTVDBMap is None:                  return 0
+  AniDB_results = SearchResults()
+  AniDB.Search(AniDB_results, media, lang, manual, movie)
+  AniDB_to_TVDB = dict((anime.get('anidbid'), anime.get('tvdbid') or '') for anime in AnimeLists.AniDBTVDBMap.iter('anime'))
+  TVDB_results  = {}
+  for result in AniDB_results:
+    TVDBid = AniDB_to_TVDB.get(result.id.split('-', 1)[1], '')
+    if not TVDBid.isdigit():  continue  # 'movie', 'OVA', 'hentai', ... are not TVDB series
+    if TVDBid not in TVDB_results or result.score > TVDB_results[TVDBid][0]:  TVDB_results[TVDBid] = (result.score, re.sub(r'( \[[^\[\]]*\])+$', '', result.name))
+  for TVDBid, (score, title) in sorted(TVDB_results.items(), key=lambda x: x[1][0], reverse=True):
     if maxi<score:  maxi = score
-    Log.Info("TVDB  - score: '%3d', id: '%6s', title: '%s'" % (score, series_id, series_name))
-    results.Append(MetadataSearchResult(id="%s-%s" % ("tvdb", series_id), name="%s [%s-%s]" % (series_name, "tvdb", series_id), year=series_year, lang=lang, score=score) )
+    Log.Info("TVDB  - score: '%3d', id: '%6s', title: '%s'" % (score, TVDBid, title))
+    results.Append(MetadataSearchResult(id="%s-%s" % ("tvdb", TVDBid), name="%s [%s-%s]" % (title, "tvdb", TVDBid), year=None, lang=lang, score=score) )
   return maxi

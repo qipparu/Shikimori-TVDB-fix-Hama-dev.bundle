@@ -12,6 +12,7 @@ import AniDB
 ### Variables ###
 AniDBTVDBMap     = None
 AniDBMovieSets   = None
+AniDBTVDBMapMerged = {}
 SCUDLEE_MASTER   = 'https://raw.githubusercontent.com/Anime-Lists/anime-lists/master/anime-list-master.xml'                                  # ScudLee mapping file url
 SCUDLEE_MOVIESET = 'https://raw.githubusercontent.com/Anime-Lists/anime-lists/master/anime-movieset-list.xml'
 SCUDLEE_CUSTOM   = 'anime-list-custom.xml'
@@ -49,12 +50,20 @@ def GetAniDBTVDBMapCustom(media, movie):
       try:
         AniDBTVDBMapCustom = XML.ElementFromString(Core.storage.load(scudlee_filename_custom))
         Log.Info("Local custom mapping file loaded: {}".format(scudlee_filename_custom))
-      except:  Log.Error("Failed to open: '%s', error: '%s'" % (scudlee_filename_custom, e))
+      except Exception as e:  Log.Error("Failed to open: '%s', error: '%s'" % (scudlee_filename_custom, e))
       else:    break
     dir = os.path.dirname(dir) if len(dir) > len(root) else ''  # Clear variable if we've just finished processing down to (and including) root
   else:  Log.Info("Local custom mapping file not present: {}".format(SCUDLEE_CUSTOM))
   return AniDBTVDBMapCustom
   
+### Reuse the merged list until the custom file changes, as copying the full list on every update is slow ###
+def GetMergedMap(AniDBTVDBMapCustom):
+  key = XML.StringFromElement(AniDBTVDBMapCustom)
+  if key not in AniDBTVDBMapMerged:
+    if len(AniDBTVDBMapMerged) >= 3:  AniDBTVDBMapMerged.clear()  # Each entry holds a full copy of the list
+    AniDBTVDBMapMerged[key] = MergeMaps(AniDBTVDBMap, AniDBTVDBMapCustom)
+  return AniDBTVDBMapMerged[key]
+
 ### Anidb Movie collection ###
 def GetAniDBMovieSets():  
   global AniDBMovieSets
@@ -62,6 +71,19 @@ def GetAniDBMovieSets():
   if AniDBMovieSets is None:  raise Exception("GetAniDBMovieSets() - Failed to load core file '%s'" % os.path.basename(SCUDLEE_MOVIESET))  #;  AniDB_Movie_Set = XML.ElementFromString("<anime-set-list></anime-set-list>") 
   else: Log.Info("Entries loaded: {}, File: {}".format(len(AniDBMovieSets), SCUDLEE_MOVIESET))
   
+### anidb3 moves specials to a new season or past episode 100, so those files don't exist on TVDB ###
+def DetectAnidb3(media, source, mappingList, dict_TheTVDB):
+  if source!='tvdb' or Dict(mappingList, 'possible_anidb3') or not Dict(dict_TheTVDB, 'seasons'):  return False
+  max_season = Dict(mappingList, 'season_map', 'max_season', default=None)
+  if max_season is None:  return False
+  for season in media.seasons:
+    for episode in media.seasons[season].episodes:
+      if (int(season)>int(max_season) or int(episode)>100) and not Dict(dict_TheTVDB, 'seasons', season, 'episodes', episode):
+        SaveDict(True, mappingList, 'possible_anidb3')
+        mappingList['season_map'].pop('max_season', None)  # TheTVDB.GetMetadata rebuilds it when reloaded
+        return True
+  return False
+
 ### Get the tvdbId from the AnimeId or the other way around ###
 def GetMetadata(media, movie, error_log, id):
   Log.Info("=== AnimeLists.GetMetadata() ===".ljust(157, '='))
@@ -77,20 +99,21 @@ def GetMetadata(media, movie, error_log, id):
   TMDBid                         = ""
   IMDBid                         = ""
   tvdb_numbering                 = True if not movie and (TVDB_id or AniDB_id and max(map(int, media.seasons.keys()))>1) else False
+  if source=='tsdb' and id.isdigit():  SaveDict(id, mappingList, 'tsdb')  # TMDB TV id forced in the folder name, the library uses TMDB numbering
 
   ### Search for match ###
   Log.Info("tvdb_numbering: {}".format(tvdb_numbering))
   AniDB_id2, TVDB_id2 = "",""
 
   AniDBTVDBMapCustom = GetAniDBTVDBMapCustom(media, movie)
-  if AniDBTVDBMapCustom:  AniDBTVDBMapFull = MergeMaps(AniDBTVDBMap, AniDBTVDBMapCustom)
+  if AniDBTVDBMapCustom:  AniDBTVDBMapFull = GetMergedMap(AniDBTVDBMapCustom)
   else:                   AniDBTVDBMapFull = AniDBTVDBMap
 
   def anime_core(anime):
     defaulttvdbseason = anime.get('defaulttvdbseason') if anime.get('defaulttvdbseason') and anime.get('defaulttvdbseason') != 'a' else '1'
     episodeoffset     = anime.get('episodeoffset')     if anime.get('episodeoffset')                                               else '0'
     s1_mapping_count  = len(anime.xpath("mapping-list/mapping[@anidbseason='1'][@tvdbseason='0' or @tvdbseason='1']"))
-    s1e1_mapping      = True if anime.xpath("mapping-list/mapping[@anidbseason='1'][@tvdbseason='1'][contains(text(), '-1;')]") else False
+    s1e1_mapping      = True if anime.xpath("mapping-list/mapping[@anidbseason='1'][@tvdbseason='1'][contains(text(), '-1;') or (@start='1' and (not(@offset) or @offset='0'))]") else False
     is_primary_series = True if defaulttvdbseason == '1' and episodeoffset == '0' and (s1_mapping_count == 0 or s1e1_mapping)   else False
     return defaulttvdbseason, episodeoffset, s1_mapping_count, is_primary_series
 
@@ -112,6 +135,7 @@ def GetMetadata(media, movie, error_log, id):
     # nothing found, skip
     else: continue
     found = True
+    if AniDBid and (anime.get('tmdbtv') or '').isdigit():  SaveDict(tmdb_mapping(anime), mappingList, 'TMDB', AniDBid)
 
     defaulttvdbseason, episodeoffset, s1_mapping_count, is_primary_series = anime_core(anime)
 
@@ -156,6 +180,7 @@ def GetMetadata(media, movie, error_log, id):
       if source=="tvdb6" and int(episodeoffset)>0:  SaveDict({'min': '0', 'max': '0'}, mappingList, 'season_map', AniDBid)  # Force series as special if not starting the TVDB season
 
       for season in anime.iter('mapping'):  ### mapping list: <mapping-list> <mapping anidbseason="0" tvdbseason="0">;1-12;2-14;3-16;4-18;</mapping> </mapping-list> 
+        if season.get('tvdbseason') is None:  continue  # TMDB only row, read by tmdb_mapping()
         anidbseason, tvdbseason, offset, start, end = season.get('anidbseason'), season.get('tvdbseason'), season.get('offset') or '0', season.get('start'), season.get('end')
         Log.Info("    - season: [{:>2}],           [{:>2}], range:       [{:>3}-{:>3}], offset: {:>3}, text: {}".format(anidbseason, tvdbseason, start or '000', end or '000', offset, (season.text or '').strip(';')))
         for ep in range(int(start), int(end or '0')+1)        if start       else []:
@@ -163,11 +188,15 @@ def GetMetadata(media, movie, error_log, id):
           if not Dict(mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+str(ep+int(offset))):
             SaveDict((anidbseason, str(ep),          AniDBid), mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+str(ep+int(offset)) ) #mappingList['TVDB'][s1e1]=(AniDB_season, AniDB_episode, AniDBid) for start-end mappings
           #else: Log.Info("already present")
-        for ep in filter(None, season.text.split(';')) if season.text else []:
+        for ep in sorted(filter(None, season.text.split(';')), key=lambda x: '+' in x) if season.text else []:  # Single episode mappings first so they keep priority over ;1-1+2;
           if not '-' in ep:
             Log.Info('[!] MAPPING ERROR, season.text: "{}", ep mapping missing hyphen: "{}"'.format(season.text, ep))
-          elif not Dict(mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+ep.split('-')[1]):
-            SaveDict((anidbseason, ep.split('-')[0], AniDBid), mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+ep.split('-')[1])     #mappingList['TVDB'][s1e1]=(AniDB_season, AniDB_episode, AniDBid) for manual mapping like '1-12'
+          else:
+            tvdb_episodes = ep.split('-')[1].split('+')  # ;1-1+2; is one AniDB episode containing several TVDB episodes
+            free_episodes = [x for x in tvdb_episodes if not Dict(mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+x)]
+            for tvdb_episode in free_episodes or [ep.split('-')[1]]:
+              if not Dict(mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+tvdb_episode):
+                SaveDict((anidbseason, ep.split('-')[0], AniDBid), mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+tvdb_episode)     #mappingList['TVDB'][s1e1]=(AniDB_season, AniDB_episode, AniDBid) for manual mapping like '1-12'
           #elif '-' not in (mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+ep.split('-')[1]):
           #  SaveDict((anidbseason, Dict(mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+ep.split('-')[1])[1]+'-'+ep.split('-')[0], AniDBid), mappingList, 'TVDB', 's'+str(tvdbseason or '1')+'e'+ep.split('-')[1])
           #  Log.Info("already present so converting to range but range not supported")
@@ -230,6 +259,36 @@ def GetMetadata(media, movie, error_log, id):
   Log.Info("AnimeLists_dict: {}".format(DictString(AnimeLists_dict, 1)))
   return AnimeLists_dict, AniDB_winner, TVDB_winner if TVDB_winner.isdigit() else "", Dict(mappingList, 'tmdbid') or TMDB_id, Dict(mappingList, 'imdbid') or IMDB_id, mappingList
 
+### Read the TMDB numbering of an anime entry ###
+def tmdb_mapping(anime):
+  mapping = {'tv': anime.get('tmdbtv'), 'season': anime.get('tmdbseason') or '', 'offset': int(anime.get('tmdboffset') or 0), 'episodes': {}, 'ranges': []}
+  for row in anime.iter('mapping'):
+    anidbseason, tmdbseason, start, end, offset = row.get('anidbseason'), row.get('tmdbseason'), row.get('start'), row.get('end'), row.get('offset')
+    if not anidbseason or not tmdbseason:  continue
+    if start or offset:  mapping['ranges'].append((anidbseason, int(start or 1), int(end) if end else None, tmdbseason, int(offset or 0)))
+    for ep in [ep.strip() for ep in (row.text or '').split(';') if ep.strip()]:  # ;1-2;2-0; a target of 0 means no TMDB episode, 1-1+2 uses the first
+      parts = ep.split('-', 1)
+      if len(parts)==2 and parts[0].isdigit() and parts[1].split('+')[0].isdigit():
+        mapping['episodes'].setdefault('s{}e{}'.format(anidbseason, int(parts[0])), (tmdbseason, parts[1].split('+')[0]))
+  return mapping
+
+### Translate AniDB numbering into TMDB numbering: (tmdbtv, season or 'a' for absolute, episode), None if not mapped ###
+def tmdb_ep(mappingList, season, episode, anidbid):
+  mapping = Dict(mappingList, 'TMDB', anidbid)
+  if not mapping or not str(episode).isdigit():  return None
+  ep     = int(episode)
+  target = Dict(mapping, 'episodes', 's{}e{}'.format(season, ep))  # Individual mappings win over ranges and the default season
+  if target:  tmdbseason, tmdbepisode = target[0], int(target[1])
+  else:
+    for anidbseason, start, end, range_season, offset in mapping['ranges']:
+      if anidbseason==str(season) and start<=ep and (end is None or ep<=end):
+        tmdbseason, tmdbepisode = range_season, ep+offset
+        break
+    else:
+      if str(season)!='1' or not mapping['season']:  return None  # Specials need an explicit mapping
+      tmdbseason, tmdbepisode = mapping['season'], ep+mapping['offset']
+  return (mapping['tv'], tmdbseason, tmdbepisode) if tmdbepisode>0 else None
+
 ### Translate AniDB numbering into TVDB numbering ###
 def tvdb_ep(mappingList, season, episode, anidbid=''):
   '''
@@ -276,7 +335,7 @@ def tvdb_ep(mappingList, season, episode, anidbid=''):
   value    = (season, episode, anidbid)
   tvdbList = Dict(mappingList, 'TVDB', default={})
   if value in tvdbList.values():
-    mapping = list(tvdbList.keys())[list(tvdbList.values()).index(value)][1:].split('e')
+    mapping = sorted([key[1:].split('e') for key in tvdbList if tvdbList[key] == value], key=lambda x: (int(x[0]), common.natural_sort_key(x[1])))[0]  # First TVDB episode if it maps to several
     if debug:  Log.Info('[?] (#2) value "{}" in mappingList "{}"'.format(value, mappingList)) 
   
   # if not mapped with mapping, specials are not mapped with tvdb
